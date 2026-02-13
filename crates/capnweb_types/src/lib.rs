@@ -102,6 +102,42 @@ pub enum Message<'a> {
         /// this count reaches zero.
         refcount: u64,
     },
+    /// Like `["push", expression]`, asks the recipient to evaluate the given expression.
+    ///
+    /// The expression is implicitly assigned the next sequential import ID
+    /// (in the positive direction). However, unlike "push":
+    ///
+    /// * Promise pipelining on the result is not supported. The caller must not refer to the
+    ///   import ID in subsequent expressions.
+    /// * The expression is automatically considered "pulled".
+    ///   The sender does not need to send a separate "pull" message.
+    /// * Once the recipient sends a "resolve" or "reject" message for the expression's result,
+    ///   the export is implicitly released (with a refcount of 1).
+    ///   The sender does not need to send a separate "release" message.
+    ///
+    /// This message type is designed for streaming writes, where the result is expected to be
+    /// empty, and the overhead of separate "pull" and "release" messages is high.
+    Stream(Expression<'a>),
+    /// Creates a "pipe" on the remote end.
+    ///
+    /// A pipe consists of a `ReadableStream` end and a `WritableStream` end.
+    /// The pipe is implicitly assigned the next sequential import ID (in the positive direction),
+    /// similar to `["push", expression]`.
+    ///
+    /// The new import is not a promise. It is immediately usable as if it were a
+    /// `WritableStream` — the sender can call `write`, `close`, and/or `abort` on it, using the
+    /// same interface as described for the [`Expression::Writable`] expression.
+    ///
+    /// The readable end of the pipe can be referenced in a subsequent message using an
+    /// [`Expression::Readable`]. This expression can only be used once per pipe.
+    ///
+    /// The purpose of the pipe mechanism is to support sending `ReadableStream` over RPC.
+    /// When a message contains a `ReadableStream`, the sender first sends a `["pipe"]` message
+    /// to establish the writable end, then begins pumping the stream's data through it
+    /// (by calling `write`, `close`, `abort`), and includes the readable end in the subsequent
+    /// message via [`Expression::Readable`]. This allows data to start flowing immediately
+    /// without waiting for a network round trip.
+    Pipe,
     /// Indicates that the sender has experienced an error causing it to terminate the session
     ///
     /// The expression evaluates to the error which caused the abort. No further messages
@@ -127,6 +163,8 @@ impl Serialize for Message<'_> {
                 import_id,
                 refcount,
             } => ("release", import_id, refcount).serialize(serializer),
+            Message::Stream(expr) => ("stream", expr).serialize(serializer),
+            Message::Pipe => ("pipe",).serialize(serializer),
             Message::Abort(expr) => ("abort", expr).serialize(serializer),
         }
     }
@@ -215,6 +253,23 @@ impl<'de> serde_core::de::Deserialize<'de> for Message<'de> {
                             import_id,
                             refcount,
                         })
+                    }
+                    "stream" => {
+                        let expected = "a stream message";
+                        let expr: Expression = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(1, &expected))?;
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(3, &expected));
+                        }
+                        Ok(Message::Stream(expr))
+                    }
+                    "pipe" => {
+                        let expected = "a pipe message";
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(2, &expected));
+                        }
+                        Ok(Message::Pipe)
                     }
                     "abort" => {
                         let expected = "an abort message";

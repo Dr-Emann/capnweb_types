@@ -1,0 +1,7 @@
+---
+source: crates/capnweb_types/tests/lib_tests.rs
+expression: original
+---
+[
+  "pipe"
+]

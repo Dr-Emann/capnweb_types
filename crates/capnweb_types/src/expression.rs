@@ -2,7 +2,7 @@
 
 use crate::{Id, Str, StringOrArray};
 use serde_core::de::{SeqAccess, Unexpected};
-use serde_core::{Deserializer, Serialize, Deserialize, Serializer};
+use serde_core::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Formatter;
@@ -180,6 +180,8 @@ pub enum Expression<'a> {
     Undefined,
 
     /// Reference an imported value, possibly performing actions on it
+    #[doc(alias = "pipeline")]
+    #[doc(alias = "import")]
     Import {
         /// The ID of the import being referenced
         id: Id,
@@ -200,11 +202,54 @@ pub enum Expression<'a> {
     /// The sender will proactively send a "resolve" (or "reject") message for this ID when the
     /// promise resolves (unless it is released first). The recipient does not need to "pull" the
     /// promise explicitly; it is assumed that the recipient always wants the resolution.
+    #[doc(alias = "promise")]
+    #[doc(alias = "export")]
     Export {
         /// The ID of the export
         id: Id,
         /// The type of resolution (promise or stub)
         resolution: Resolution,
+    },
+    /// Represents a `WritableStream`.
+    ///
+    /// The sender has called `getWriter()` on the stream, locking it, and holds the writer to
+    /// handle incoming operations.
+    ///
+    /// If the export is released without `close()` having been called, the sender will abort the
+    /// stream, indicating an abnormal termination (e.g., network disconnect).
+    ///
+    /// The receiver does not need to wait for each `write()` call to complete before sending the
+    /// next one, nor before sending `close()`. The sender will process writes in order.
+    /// The receiver should wait for `close()` to complete to verify that all writes were
+    /// successful; if any write failed, `close()` will also fail with that error.
+    ///
+    /// See also [`Message::Pipe`](crate::Message::Pipe) for how writable streams are created
+    /// in the context of piping a `ReadableStream` over RPC.
+    Writable {
+        /// An entry on the export table that accepts the following method calls:
+        ///
+        /// - `write(chunk)` - Write a chunk to the stream. The chunk can be any RPC-compatible value.
+        /// - `close()` - Close the stream normally, indicating all data has been written.
+        /// - `abort(reason?)` - Abort the stream with an optional reason.
+        ///
+        /// These methods correspond to the methods of `WritableStreamDefaultWriter`.
+        export_id: Id,
+    },
+
+    /// References the readable end of a pipe previously created by a [`Pipe`] message.
+    ///
+    /// This expression can only be used once per pipe. Once the readable end has been retrieved,
+    /// it is removed from the pipe entry.
+    ///
+    /// See the description of [`Pipe`] in the top-level messages section for an explanation of
+    /// how pipes and readable streams work together.
+    ///
+    /// [`Pipe`]: crate::Message::Pipe
+    Readable {
+        /// Refers to an import table entry that was created as a pipe.
+        ///
+        /// The expression evaluates to a `ReadableStream`.
+        import_id: Id,
     },
 }
 
@@ -347,6 +392,8 @@ impl Serialize for Expression<'_> {
                 (ty_str, id).serialize(serializer)
             }
             Expression::Array(inner) => (inner,).serialize(serializer),
+            Expression::Writable { export_id } => ("writable", export_id).serialize(serializer),
+            Expression::Readable { import_id } => ("readable", import_id).serialize(serializer),
         }
     }
 }
@@ -517,7 +564,9 @@ impl<'de> Deserialize<'de> for Expression<'de> {
                         let operation = if let Some(path) = seq.next_element::<Path<'de>>()? {
                             if let Some(args) = seq.next_element::<Box<[Expression<'de>]>>()? {
                                 if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
-                                    return Err(serde_core::de::Error::invalid_length(4, &expected));
+                                    return Err(serde_core::de::Error::invalid_length(
+                                        4, &expected,
+                                    ));
                                 }
                                 Some(ImportOperation::Call { path, args })
                             } else {
@@ -547,7 +596,10 @@ impl<'de> Deserialize<'de> for Expression<'de> {
                             .next_element()?
                             .ok_or_else(|| serde_core::de::Error::invalid_length(4, &expected))?;
                         if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
-                            return Err(serde_core::de::Error::invalid_length(5, &"a remap expression"));
+                            return Err(serde_core::de::Error::invalid_length(
+                                5,
+                                &"a remap expression",
+                            ));
                         }
                         Ok(Expression::Remap(Box::new(Remap {
                             import_id,
@@ -570,6 +622,26 @@ impl<'de> Deserialize<'de> for Expression<'de> {
                             return Err(serde_core::de::Error::invalid_length(3, &expected));
                         }
                         Ok(Expression::Export { id, resolution })
+                    }
+                    "writable" => {
+                        let expected = "a writable expression";
+                        let export_id: Id = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(1, &expected))?;
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(3, &expected));
+                        }
+                        Ok(Expression::Writable { export_id })
+                    }
+                    "readable" => {
+                        let expected = "a readable expression";
+                        let import_id: Id = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(1, &expected))?;
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(3, &expected));
+                        }
+                        Ok(Expression::Readable { import_id })
                     }
                     other_kind => Err(serde_core::de::Error::invalid_value(
                         Unexpected::Str(other_kind),

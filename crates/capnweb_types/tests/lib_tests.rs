@@ -1,5 +1,5 @@
-use capnweb_types::{Expression, Message};
 use capnweb_types::expression::*;
+use capnweb_types::{Expression, Message};
 use serde_json;
 use std::collections::BTreeMap;
 
@@ -443,6 +443,46 @@ mod serialization_tests {
     }
 
     #[test]
+    fn test_writable_expression_serialization() {
+        let writable = Expression::Writable { export_id: 5 };
+        insta::assert_json_snapshot!(writable, @r#"
+        [
+          "writable",
+          5
+        ]
+        "#);
+
+        // Negative export ID
+        let writable_neg = Expression::Writable { export_id: -3 };
+        insta::assert_json_snapshot!(writable_neg, @r#"
+        [
+          "writable",
+          -3
+        ]
+        "#);
+    }
+
+    #[test]
+    fn test_readable_expression_serialization() {
+        let readable = Expression::Readable { import_id: 3 };
+        insta::assert_json_snapshot!(readable, @r#"
+        [
+          "readable",
+          3
+        ]
+        "#);
+
+        // Negative import ID
+        let readable_neg = Expression::Readable { import_id: -1 };
+        insta::assert_json_snapshot!(readable_neg, @r#"
+        [
+          "readable",
+          -1
+        ]
+        "#);
+    }
+
+    #[test]
     fn test_export_expression_serialization() {
         // Export stub
         let export_stub = Expression::Export {
@@ -835,6 +875,52 @@ mod message_tests {
     }
 
     #[test]
+    fn test_stream_message_serialization() {
+        let stream_int = Message::Stream(Expression::Int(42));
+        insta::assert_json_snapshot!(stream_int, @r#"
+        [
+          "stream",
+          42
+        ]
+        "#);
+
+        // Stream with a complex expression (import call)
+        let stream_call = Message::Stream(Expression::Import {
+            id: 1,
+            operation: Some(ImportOperation::Call {
+                path: Box::new([PathSegment::Name("write".into())]),
+                args: Box::new([Expression::String("chunk".into())]),
+            }),
+            resolution: Resolution::Promise,
+        });
+        insta::assert_json_snapshot!(stream_call, @r#"
+        [
+          "stream",
+          [
+            "pipeline",
+            1,
+            [
+              "write"
+            ],
+            [
+              "chunk"
+            ]
+          ]
+        ]
+        "#);
+    }
+
+    #[test]
+    fn test_pipe_message_serialization() {
+        let pipe = Message::Pipe;
+        insta::assert_json_snapshot!(pipe, @r#"
+        [
+          "pipe"
+        ]
+        "#);
+    }
+
+    #[test]
     fn test_abort_message_serialization() {
         let abort_simple = Message::Abort(Expression::String("Connection lost".into()));
         insta::assert_json_snapshot!(abort_simple, @r#"
@@ -908,6 +994,8 @@ mod roundtrip_tests {
                 id: -10,
                 resolution: Resolution::Promise,
             },
+            Expression::Writable { export_id: 5 },
+            Expression::Readable { import_id: 3 },
         ];
 
         for (i, original) in test_cases.into_iter().enumerate() {
@@ -944,6 +1032,8 @@ mod roundtrip_tests {
                 refcount: 3,
             },
             Message::Abort(Expression::String("shutdown".into())),
+            Message::Stream(Expression::Int(1)),
+            Message::Pipe,
         ];
 
         for (i, original) in test_messages.into_iter().enumerate() {
@@ -1044,5 +1134,56 @@ mod edge_case_tests {
             current = Expression::Object(obj);
         }
         insta::assert_json_snapshot!(current);
+    }
+}
+
+#[cfg(test)]
+mod deserialization_tests {
+    use super::*;
+
+    // --- Expression rejection tests ---
+
+    #[test]
+    fn test_writable_missing_id() {
+        let result: Result<Expression, _> = serde_json::from_str(r#"["writable"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_writable_extra_element() {
+        let result: Result<Expression, _> = serde_json::from_str(r#"["writable", 5, "extra"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_readable_missing_id() {
+        let result: Result<Expression, _> = serde_json::from_str(r#"["readable"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_readable_extra_element() {
+        let result: Result<Expression, _> = serde_json::from_str(r#"["readable", 3, "extra"]"#);
+        assert!(result.is_err());
+    }
+
+    // --- Message rejection tests ---
+
+    #[test]
+    fn test_stream_missing_expression() {
+        let result: Result<Message, _> = serde_json::from_str(r#"["stream"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_stream_extra_element() {
+        let result: Result<Message, _> = serde_json::from_str(r#"["stream", 42, "extra"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_pipe_extra_element() {
+        let result: Result<Message, _> = serde_json::from_str(r#"["pipe", "extra"]"#);
+        assert!(result.is_err());
     }
 }

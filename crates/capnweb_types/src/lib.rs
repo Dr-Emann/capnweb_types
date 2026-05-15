@@ -49,6 +49,7 @@ pub type Id = i64;
 
 /// A top-level message in the Cap'n Web protocol
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Message<'a> {
     /// Asks the recipient to evaluate the given expression
     ///

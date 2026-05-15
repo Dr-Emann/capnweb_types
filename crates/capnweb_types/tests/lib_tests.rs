@@ -126,11 +126,7 @@ mod serialization_tests {
     #[test]
     fn test_error_expression_serialization() {
         // Error without stack
-        let error_expr = Expression::Error(Box::new(Error {
-            ty: "TypeError".into(),
-            message: "test message".into(),
-            stack: None,
-        }));
+        let error_expr = Expression::Error(Box::new(Error::new("TypeError", "test message")));
         insta::assert_json_snapshot!(error_expr, @r#"
         [
           "error",
@@ -140,11 +136,9 @@ mod serialization_tests {
         "#);
 
         // Error with stack
-        let error_with_stack = Expression::Error(Box::new(Error {
-            ty: "RangeError".into(),
-            message: "out of range".into(),
-            stack: Some("at line 42".into()),
-        }));
+        let mut err = Error::new("RangeError", "out of range");
+        err.stack = Some("at line 42".into());
+        let error_with_stack = Expression::Error(Box::new(err));
         insta::assert_json_snapshot!(error_with_stack, @r#"
         [
           "error",
@@ -155,16 +149,198 @@ mod serialization_tests {
         "#);
 
         // Different error types
-        let syntax_error = Expression::Error(Box::new(Error {
-            ty: "SyntaxError".into(),
-            message: "unexpected token".into(),
-            stack: None,
-        }));
+        let syntax_error =
+            Expression::Error(Box::new(Error::new("SyntaxError", "unexpected token")));
         insta::assert_json_snapshot!(syntax_error, @r#"
         [
           "error",
           "SyntaxError",
           "unexpected token"
+        ]
+        "#);
+
+        // Error with props and a stack: stack occupies element 4, props element 5
+        let mut err = Error::new("AggregateError", "multiple failures");
+        err.stack = Some("at line 7".into());
+        err.props = Some(BTreeMap::from([(
+            "cause".into(),
+            Expression::String("root".into()),
+        )]));
+        let error_with_props = Expression::Error(Box::new(err));
+        insta::assert_json_snapshot!(error_with_props, @r#"
+        [
+          "error",
+          "AggregateError",
+          "multiple failures",
+          "at line 7",
+          {
+            "cause": "root"
+          }
+        ]
+        "#);
+
+        // Error with props but no stack: stack is serialized as null so props stays in element 5
+        let mut err = Error::new("AggregateError", "multiple failures");
+        err.props = Some(BTreeMap::from([(
+            "cause".into(),
+            Expression::String("root".into()),
+        )]));
+        let error_props_no_stack = Expression::Error(Box::new(err));
+        insta::assert_json_snapshot!(error_props_no_stack, @r#"
+        [
+          "error",
+          "AggregateError",
+          "multiple failures",
+          null,
+          {
+            "cause": "root"
+          }
+        ]
+        "#);
+    }
+
+    #[test]
+    fn test_blob_expression_serialization() {
+        let blob = Expression::Blob {
+            mime_type: "text/plain".into(),
+            readable: Box::new(Expression::Readable { import_id: 7 }),
+        };
+        insta::assert_json_snapshot!(blob, @r#"
+        [
+          "blob",
+          "text/plain",
+          [
+            "readable",
+            7
+          ]
+        ]
+        "#);
+
+        // Empty MIME type is valid
+        let untyped_blob = Expression::Blob {
+            mime_type: "".into(),
+            readable: Box::new(Expression::Readable { import_id: 1 }),
+        };
+        insta::assert_json_snapshot!(untyped_blob, @r#"
+        [
+          "blob",
+          "",
+          [
+            "readable",
+            1
+          ]
+        ]
+        "#);
+    }
+
+    #[test]
+    fn test_headers_expression_serialization() {
+        let headers = Expression::Headers {
+            pairs: Box::new([
+                ("content-type".into(), "text/plain".into()),
+                ("x-custom".into(), "value".into()),
+            ]),
+        };
+        insta::assert_json_snapshot!(headers, @r#"
+        [
+          "headers",
+          [
+            [
+              "content-type",
+              "text/plain"
+            ],
+            [
+              "x-custom",
+              "value"
+            ]
+          ]
+        ]
+        "#);
+
+        let empty_headers = Expression::Headers {
+            pairs: Box::new([]),
+        };
+        insta::assert_json_snapshot!(empty_headers, @r#"
+        [
+          "headers",
+          []
+        ]
+        "#);
+    }
+
+    #[test]
+    fn test_request_expression_serialization() {
+        // Typed fields serialize first, then `other` entries in sorted key order
+        let mut init = RequestInit::default();
+        init.method = Some("POST".into());
+        init.other.insert(
+            "referrerPolicy".into(),
+            RawValue::String("no-referrer".into()),
+        );
+        init.other.insert("keepalive".into(), RawValue::Bool(true));
+        let request = Expression::Request {
+            url: "https://example.com/".into(),
+            init,
+        };
+        insta::assert_json_snapshot!(request, @r#"
+        [
+          "request",
+          "https://example.com/",
+          {
+            "method": "POST",
+            "keepalive": true,
+            "referrerPolicy": "no-referrer"
+          }
+        ]
+        "#);
+
+        // Default init serializes to an empty object
+        let bare_request = Expression::Request {
+            url: "https://example.com/".into(),
+            init: RequestInit::default(),
+        };
+        insta::assert_json_snapshot!(bare_request, @r#"
+        [
+          "request",
+          "https://example.com/",
+          {}
+        ]
+        "#);
+    }
+
+    #[test]
+    fn test_response_expression_serialization() {
+        // Typed fields (status, statusText) serialize first, then `other` entries
+        let mut init = ResponseInit::default();
+        init.status = Some(200);
+        init.status_text = Some("OK".into());
+        init.other
+            .insert("cf".into(), RawValue::String("custom".into()));
+        let response = Expression::Response {
+            body: Box::new(Expression::Null),
+            init,
+        };
+        insta::assert_json_snapshot!(response, @r#"
+        [
+          "response",
+          null,
+          {
+            "status": 200,
+            "statusText": "OK",
+            "cf": "custom"
+          }
+        ]
+        "#);
+
+        let bare_response = Expression::Response {
+            body: Box::new(Expression::String("hi".into())),
+            init: ResponseInit::default(),
+        };
+        insta::assert_json_snapshot!(bare_response, @r#"
+        [
+          "response",
+          "hi",
+          {}
         ]
         "#);
     }
@@ -795,11 +971,7 @@ mod message_tests {
     fn test_reject_message_serialization() {
         let reject_error = Message::Reject {
             export_id: -10,
-            value: Expression::Error(Box::new(Error {
-                ty: "Error".into(),
-                message: "rejected".into(),
-                stack: None,
-            })),
+            value: Expression::Error(Box::new(Error::new("Error", "rejected"))),
         };
         insta::assert_json_snapshot!(reject_error, @r#"
         [
@@ -813,13 +985,11 @@ mod message_tests {
         ]
         "#);
 
+        let mut err = Error::new("TimeoutError", "operation timed out");
+        err.stack = Some("at timeout handler".into());
         let reject_with_stack = Message::Reject {
             export_id: -20,
-            value: Expression::Error(Box::new(Error {
-                ty: "TimeoutError".into(),
-                message: "operation timed out".into(),
-                stack: Some("at timeout handler".into()),
-            })),
+            value: Expression::Error(Box::new(err)),
         };
         insta::assert_json_snapshot!(reject_with_stack, @r#"
         [
@@ -930,11 +1100,9 @@ mod message_tests {
         ]
         "#);
 
-        let abort_error = Message::Abort(Expression::Error(Box::new(Error {
-            ty: "FatalError".into(),
-            message: "Connection terminated".into(),
-            stack: Some("stack trace".into()),
-        })));
+        let mut err = Error::new("FatalError", "Connection terminated");
+        err.stack = Some("stack trace".into());
+        let abort_error = Message::Abort(Expression::Error(Box::new(err)));
         insta::assert_json_snapshot!(abort_error, @r#"
         [
           "abort",
@@ -969,11 +1137,7 @@ mod roundtrip_tests {
             Expression::Date(1640995200000.0),    // Jan 1, 2022
             Expression::Bytes("dGVzdA==".into()), // base64 "test"
             Expression::BigInt("12345678901234567890".into()),
-            Expression::Error(Box::new(Error {
-                ty: "TypeError".into(),
-                message: "test error".into(),
-                stack: None,
-            })),
+            Expression::Error(Box::new(Error::new("TypeError", "test error"))),
             Expression::Array(Box::new([
                 Expression::Int(1),
                 Expression::String("two".into()),
@@ -1021,11 +1185,7 @@ mod roundtrip_tests {
             },
             Message::Reject {
                 export_id: -10,
-                value: Expression::Error(Box::new(Error {
-                    ty: "Error".into(),
-                    message: "failed".into(),
-                    stack: None,
-                })),
+                value: Expression::Error(Box::new(Error::new("Error", "failed"))),
             },
             Message::Release {
                 import_id: 100,
@@ -1184,6 +1344,223 @@ mod deserialization_tests {
     #[test]
     fn test_pipe_extra_element() {
         let result: Result<Message, _> = serde_json::from_str(r#"["pipe", "extra"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_error_three_element_form() {
+        let expr: Expression =
+            serde_json::from_str(r#"["error", "TypeError", "bad input"]"#).unwrap();
+        let Expression::Error(e) = expr else {
+            panic!("expected Error")
+        };
+        assert_eq!(&*e.ty, "TypeError");
+        assert_eq!(&*e.message, "bad input");
+        assert!(e.stack.is_none());
+        assert!(e.props.is_none());
+    }
+
+    #[test]
+    fn test_error_four_element_form() {
+        let expr: Expression =
+            serde_json::from_str(r#"["error", "RangeError", "out of range", "at foo:1"]"#).unwrap();
+        let Expression::Error(e) = expr else {
+            panic!("expected Error")
+        };
+        assert_eq!(&*e.ty, "RangeError");
+        assert_eq!(&*e.stack.unwrap(), "at foo:1");
+        assert!(e.props.is_none());
+    }
+
+    #[test]
+    fn test_error_five_element_form_with_stack() {
+        let expr: Expression =
+            serde_json::from_str(r#"["error", "Error", "msg", "at foo:1", {"cause": "bad"}]"#)
+                .unwrap();
+        let Expression::Error(e) = expr else {
+            panic!("expected Error")
+        };
+        assert_eq!(&*e.stack.unwrap(), "at foo:1");
+        let props = e.props.expect("props present");
+        let Some(Expression::String(cause)) = props.get("cause") else {
+            panic!("expected string cause");
+        };
+        assert_eq!(&**cause, "bad");
+    }
+
+    #[test]
+    fn test_error_five_element_form_null_stack() {
+        let expr: Expression =
+            serde_json::from_str(r#"["error", "Error", "msg", null, {"cause": "bad"}]"#).unwrap();
+        let Expression::Error(e) = expr else {
+            panic!("expected Error")
+        };
+        assert!(e.stack.is_none());
+        let props = e.props.expect("props present");
+        let Some(Expression::String(cause)) = props.get("cause") else {
+            panic!("expected string cause");
+        };
+        assert_eq!(&**cause, "bad");
+    }
+
+    #[test]
+    fn test_float_special_value_deserialization() {
+        let inf: Expression = serde_json::from_str(r#"["inf"]"#).unwrap();
+        let Expression::Float(inf) = inf else {
+            panic!("expected Float")
+        };
+        assert_eq!(inf, f64::INFINITY);
+
+        let neg_inf: Expression = serde_json::from_str(r#"["-inf"]"#).unwrap();
+        let Expression::Float(neg_inf) = neg_inf else {
+            panic!("expected Float")
+        };
+        assert_eq!(neg_inf, f64::NEG_INFINITY);
+
+        let nan: Expression = serde_json::from_str(r#"["nan"]"#).unwrap();
+        let Expression::Float(nan) = nan else {
+            panic!("expected Float")
+        };
+        assert!(nan.is_nan());
+    }
+
+    #[test]
+    fn test_float_special_value_extra_element() {
+        assert!(serde_json::from_str::<Expression>(r#"["inf", 1]"#).is_err());
+        assert!(serde_json::from_str::<Expression>(r#"["-inf", 1]"#).is_err());
+        assert!(serde_json::from_str::<Expression>(r#"["nan", 1]"#).is_err());
+    }
+
+    #[test]
+    fn test_blob_deserialization() {
+        let expr: Expression =
+            serde_json::from_str(r#"["blob", "text/plain", ["readable", 7]]"#).unwrap();
+        let Expression::Blob {
+            mime_type,
+            readable,
+        } = expr
+        else {
+            panic!("expected Blob")
+        };
+        assert_eq!(&*mime_type, "text/plain");
+        let Expression::Readable { import_id } = *readable else {
+            panic!("expected Readable")
+        };
+        assert_eq!(import_id, 7);
+    }
+
+    #[test]
+    fn test_blob_missing_readable() {
+        assert!(serde_json::from_str::<Expression>(r#"["blob", "text/plain"]"#).is_err());
+    }
+
+    #[test]
+    fn test_blob_extra_element() {
+        let result: Result<Expression, _> =
+            serde_json::from_str(r#"["blob", "text/plain", ["readable", 7], "extra"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_headers_deserialization() {
+        let expr: Expression =
+            serde_json::from_str(r#"["headers", [["content-type", "text/plain"]]]"#).unwrap();
+        let Expression::Headers { pairs } = expr else {
+            panic!("expected Headers")
+        };
+        assert_eq!(pairs.len(), 1);
+        let (name, value) = &pairs[0];
+        assert_eq!(&**name, "content-type");
+        assert_eq!(&**value, "text/plain");
+    }
+
+    #[test]
+    fn test_headers_extra_element() {
+        let result: Result<Expression, _> = serde_json::from_str(r#"["headers", [], "extra"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_request_deserialization() {
+        let expr: Expression = serde_json::from_str(
+            r#"["request", "https://example.com/", {"method": "POST", "referrerPolicy": "no-referrer"}]"#,
+        )
+        .unwrap();
+        let Expression::Request { url, init } = expr else {
+            panic!("expected Request")
+        };
+        assert_eq!(&*url, "https://example.com/");
+        assert_eq!(init.method.as_deref(), Some("POST"));
+        assert!(init.body.is_none());
+        // Non-typed init properties are preserved in `other`, keyed by wire name
+        let Some(RawValue::String(referrer_policy)) = init.other.get("referrerPolicy") else {
+            panic!("expected referrerPolicy in other");
+        };
+        assert_eq!(&**referrer_policy, "no-referrer");
+    }
+
+    #[test]
+    fn test_request_preserves_unknown_init_field() {
+        let expr: Expression = serde_json::from_str(
+            r#"["request", "https://example.com/", {"method": "GET", "futureField": "soon"}]"#,
+        )
+        .unwrap();
+        let Expression::Request { init, .. } = expr else {
+            panic!("expected Request")
+        };
+        assert_eq!(init.method.as_deref(), Some("GET"));
+        let Some(RawValue::String(future)) = init.other.get("futureField") else {
+            panic!("expected futureField in other");
+        };
+        assert_eq!(&**future, "soon");
+    }
+
+    #[test]
+    fn test_request_other_accepts_positive_integer() {
+        let expr: Expression =
+            serde_json::from_str(r#"["request", "https://example.com/", {"redirectCount": 3}]"#)
+                .unwrap();
+        let Expression::Request { init, .. } = expr else {
+            panic!("expected Request")
+        };
+        let Some(RawValue::Int(count)) = init.other.get("redirectCount") else {
+            panic!("expected redirectCount in other");
+        };
+        assert_eq!(*count, 3);
+    }
+
+    #[test]
+    fn test_request_extra_element() {
+        let result: Result<Expression, _> =
+            serde_json::from_str(r#"["request", "https://example.com/", {}, "extra"]"#);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_response_deserialization() {
+        let expr: Expression = serde_json::from_str(
+            r#"["response", null, {"status": 200, "statusText": "OK", "extra": "kept"}]"#,
+        )
+        .unwrap();
+        let Expression::Response { body, init } = expr else {
+            panic!("expected Response")
+        };
+        let Expression::Null = *body else {
+            panic!("expected Null body")
+        };
+        assert_eq!(init.status, Some(200));
+        assert_eq!(init.status_text.as_deref(), Some("OK"));
+        // Non-typed init properties are preserved in `other`, keyed by wire name
+        let Some(RawValue::String(extra)) = init.other.get("extra") else {
+            panic!("expected extra in other");
+        };
+        assert_eq!(&**extra, "kept");
+    }
+
+    #[test]
+    fn test_response_extra_element() {
+        let result: Result<Expression, _> =
+            serde_json::from_str(r#"["response", null, {}, "extra"]"#);
         assert!(result.is_err());
     }
 }

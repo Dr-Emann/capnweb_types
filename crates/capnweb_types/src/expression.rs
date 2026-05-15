@@ -1,11 +1,12 @@
 //! Types for capnweb expressions.
 
 use crate::{Id, Str, StringOrArray};
-use serde_core::de::{SeqAccess, Unexpected};
+use serde_core::de::{MapAccess, SeqAccess, Unexpected};
+use serde_core::ser::{SerializeMap, SerializeSeq};
 use serde_core::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fmt::Formatter;
+use std::fmt::{Formatter, Write};
 
 /// A segment in a property path, either a property name or an array index.
 #[derive(Debug)]
@@ -103,7 +104,8 @@ pub enum ImportOperation<'a> {
 }
 
 /// A JavaScript Error value
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct Error<'a> {
     /// The name of the error type (e.g. "TypeError")
     ///
@@ -117,6 +119,28 @@ pub struct Error<'a> {
     ///
     /// This should often be omitted, as it may contain sensitive information
     pub stack: Option<Str<'a>>,
+
+    /// Extra enumerable properties on the error, including `cause` and `errors` for [`AggregateError`].
+    ///
+    /// When present, [`stack`] is serialized as `null` rather than being omitted, so that
+    /// [`props`] always occupies the fifth positional element.
+    ///
+    /// [`stack`]: Error::stack
+    /// [`props`]: Error::props
+    /// [`AggregateError`]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/AggregateError
+    pub props: Option<BTreeMap<Str<'a>, Expression<'a>>>,
+}
+
+impl<'a> Error<'a> {
+    /// Creates an error with the given type and message, leaving `stack` and `props` unset.
+    pub fn new(ty: impl Into<Str<'a>>, message: impl Into<Str<'a>>) -> Self {
+        Self {
+            ty: ty.into(),
+            message: message.into(),
+            stack: None,
+            props: None,
+        }
+    }
 }
 
 /// A `map()` operation on an import
@@ -147,8 +171,249 @@ pub struct Remap<'a> {
     pub instructions: Box<[Expression<'a>]>,
 }
 
+/// Initialization parameters for a [`Expression::Request`] expression.
+///
+/// Only the most common fields are given dedicated typed members; every other
+/// init property is preserved verbatim in [`other`](RequestInit::other).
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct RequestInit<'a> {
+    /// The request body, evaluating to `null`, a string, `Uint8Array`, or `ReadableStream`.
+    ///
+    /// Unlike the other parameters, the body is an expression rather than a plain value, so it
+    /// cannot live in [`other`](RequestInit::other).
+    pub body: Option<Box<Expression<'a>>>,
+    /// The HTTP method (e.g., `"GET"`, `"POST"`).
+    pub method: Option<Str<'a>>,
+    /// The request headers as `[name, value]` string pairs.
+    pub headers: Option<Box<[(Str<'a>, Str<'a>)]>>,
+    /// Any remaining init properties (e.g. `mode`, `credentials`, `referrerPolicy`), keyed by
+    /// their wire name.
+    ///
+    /// Keys here must not duplicate `body`, `method`, or `headers`, which are serialized from
+    /// their dedicated fields.
+    pub other: BTreeMap<Str<'a>, RawValue<'a>>,
+}
+
+impl Serialize for RequestInit<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let RequestInit {
+            body,
+            method,
+            headers,
+            other,
+        } = self;
+        let count = usize::from(body.is_some())
+            + usize::from(method.is_some())
+            + usize::from(headers.is_some())
+            + other.len();
+
+        let mut map = serializer.serialize_map(Some(count))?;
+        if let Some(body) = body {
+            map.serialize_entry("body", body)?;
+        }
+        if let Some(method) = method {
+            map.serialize_entry("method", method)?;
+        }
+        if let Some(headers) = headers {
+            map.serialize_entry("headers", headers)?;
+        }
+        for (key, value) in other {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestInit<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde_core::de::Visitor<'de> for Visitor {
+            type Value = RequestInit<'de>;
+
+            fn expecting(&self, formatter: &mut Formatter) -> std::fmt::Result {
+                formatter.write_str("a request init object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut body = None;
+                let mut method = None;
+                let mut headers = None;
+                let mut other = BTreeMap::new();
+
+                while let Some(key) = map.next_key::<Str<'de>>()? {
+                    let known = match key.as_ref() {
+                        "body" => {
+                            if body.is_some() {
+                                return Err(serde_core::de::Error::duplicate_field("body"));
+                            }
+                            body = Some(map.next_value()?);
+                            true
+                        }
+                        "method" => {
+                            if method.is_some() {
+                                return Err(serde_core::de::Error::duplicate_field("method"));
+                            }
+                            method = Some(map.next_value()?);
+                            true
+                        }
+                        "headers" => {
+                            if headers.is_some() {
+                                return Err(serde_core::de::Error::duplicate_field("headers"));
+                            }
+                            headers = Some(map.next_value()?);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !known {
+                        other.insert(key, map.next_value()?);
+                    }
+                }
+
+                Ok(RequestInit {
+                    body,
+                    method,
+                    headers,
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// Initialization parameters for a [`Expression::Response`] expression.
+///
+/// Only the most common fields are given dedicated typed members; every other
+/// init property is preserved verbatim in [`other`](ResponseInit::other).
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct ResponseInit<'a> {
+    /// The HTTP status code.
+    pub status: Option<u16>,
+    /// The HTTP status message.
+    pub status_text: Option<Str<'a>>,
+    /// The response headers as `[name, value]` string pairs.
+    pub headers: Option<Box<[(Str<'a>, Str<'a>)]>>,
+    /// Any remaining init properties, keyed by their wire name.
+    ///
+    /// Keys here must not duplicate `status`, `statusText`, or `headers`, which are serialized
+    /// from their dedicated fields.
+    pub other: BTreeMap<Str<'a>, RawValue<'a>>,
+}
+
+impl Serialize for ResponseInit<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let ResponseInit {
+            status,
+            status_text,
+            headers,
+            other,
+        } = self;
+        let count = usize::from(status.is_some())
+            + usize::from(status_text.is_some())
+            + usize::from(headers.is_some())
+            + other.len();
+
+        let mut map = serializer.serialize_map(Some(count))?;
+        if let Some(status) = status {
+            map.serialize_entry("status", status)?;
+        }
+        if let Some(status_text) = status_text {
+            map.serialize_entry("statusText", status_text)?;
+        }
+        if let Some(headers) = headers {
+            map.serialize_entry("headers", headers)?;
+        }
+        for (key, value) in other {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponseInit<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde_core::de::Visitor<'de> for Visitor {
+            type Value = ResponseInit<'de>;
+
+            fn expecting(&self, formatter: &mut Formatter) -> std::fmt::Result {
+                formatter.write_str("a response init object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut status = None;
+                let mut status_text = None;
+                let mut headers = None;
+                let mut other = BTreeMap::new();
+
+                while let Some(key) = map.next_key::<Str<'de>>()? {
+                    let known = match key.as_ref() {
+                        "status" => {
+                            if status.is_some() {
+                                return Err(serde_core::de::Error::duplicate_field("status"));
+                            }
+                            status = Some(map.next_value()?);
+                            true
+                        }
+                        "statusText" => {
+                            if status_text.is_some() {
+                                return Err(serde_core::de::Error::duplicate_field("statusText"));
+                            }
+                            status_text = Some(map.next_value()?);
+                            true
+                        }
+                        "headers" => {
+                            if headers.is_some() {
+                                return Err(serde_core::de::Error::duplicate_field("headers"));
+                            }
+                            headers = Some(map.next_value()?);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !known {
+                        other.insert(key, map.next_value()?);
+                    }
+                }
+
+                Ok(ResponseInit {
+                    status,
+                    status_text,
+                    headers,
+                    other,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 /// The main expression type, representing values and references
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Expression<'a> {
     /// JSON null
     Null,
@@ -171,13 +436,57 @@ pub enum Expression<'a> {
     /// A JavaScript Date value, represented as a number of milliseconds since the Unix epoch
     Date(f64),
 
-    // The following are not (yet?) documented in the protocol, is it safe to rely on them?
     /// A byte array, encoded as a base64 string
     Bytes(Str<'a>),
     /// A BigInt value, encoded as a string
     BigInt(Str<'a>),
     /// The JavaScript `undefined` value
     Undefined,
+
+    /// A `Blob` value.
+    ///
+    /// Because reading a `Blob`'s bytes is inherently asynchronous, the pipe path is always used —
+    /// there is no inline fast path even for small blobs. The receiver must collect all chunks from
+    /// the stream before delivering the value to application code.
+    #[doc(alias = "blob")]
+    Blob {
+        /// The MIME type string (`blob.type`), which may be empty.
+        mime_type: Str<'a>,
+        /// An expression evaluating to a `ReadableStream` carrying the blob's bytes.
+        ///
+        /// In practice, the encoder always uses a [`Expression::Readable`] expression backed by a pipe.
+        readable: Box<Expression<'a>>,
+    },
+
+    /// A `Headers` object from the Fetch API, encoded as `[name, value]` string pairs.
+    #[doc(alias = "headers")]
+    Headers {
+        /// The header name-value pairs.
+        pairs: Box<[(Str<'a>, Str<'a>)]>,
+    },
+
+    /// A `Request` object from the Fetch API.
+    ///
+    /// `url` and `init` are the parameters to pass to `Request`'s constructor.
+    /// The sender should omit properties from `init` when their value is the default.
+    #[doc(alias = "request")]
+    Request {
+        /// The request URL.
+        url: Str<'a>,
+        /// Optional initialization parameters.
+        init: RequestInit<'a>,
+    },
+
+    /// A `Response` object from the Fetch API.
+    ///
+    /// `body` and `init` are the parameters to pass to `Response`'s constructor.
+    #[doc(alias = "response")]
+    Response {
+        /// The response body, evaluating to `null`, a string, `Uint8Array`, or `ReadableStream`.
+        body: Box<Expression<'a>>,
+        /// Optional initialization parameters.
+        init: ResponseInit<'a>,
+    },
 
     /// Reference an imported value, possibly performing actions on it
     #[doc(alias = "pipeline")]
@@ -251,6 +560,210 @@ pub enum Expression<'a> {
         /// The expression evaluates to a `ReadableStream`.
         import_id: Id,
     },
+}
+
+/// A raw (json) value
+///
+/// e.g. the `["request", url, init]` expression treats init as a raw json value
+pub enum RawValue<'a> {
+    /// JSON null
+    Null,
+    /// A boolean
+    Bool(bool),
+    /// A 64-bit signed integer
+    Int(i64),
+    /// A 64-bit floating point number
+    Float(f64),
+    /// A UTF-8 string
+    String(Str<'a>),
+    /// A JSON array, with raw json values inside
+    Array(Box<[RawValue<'a>]>),
+    /// A JSON object, with raw json values inside
+    Object(BTreeMap<Str<'a>, RawValue<'a>>),
+}
+
+impl std::fmt::Debug for RawValue<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RawValue::Null => f.write_str("null"),
+            RawValue::Bool(x) => x.fmt(f),
+            RawValue::Int(x) => x.fmt(f),
+            RawValue::Float(x) => x.fmt(f),
+            RawValue::String(x) => x.fmt(f),
+            RawValue::Array(arr) => {
+                f.write_char('[')?;
+                for (i, item) in arr.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    item.fmt(f)?;
+                }
+                f.write_char(']')?;
+                Ok(())
+            }
+            RawValue::Object(obj) => {
+                f.write_char('{')?;
+                for (i, (k, v)) in obj.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k:?}: {v:?}")?;
+                }
+                f.write_char('}')?;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Serialize for RawValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match *self {
+            RawValue::Null => serializer.serialize_none(),
+            RawValue::Bool(v) => serializer.serialize_bool(v),
+            RawValue::Int(v) => serializer.serialize_i64(v),
+            RawValue::Float(v) => serializer.serialize_f64(v),
+            RawValue::String(ref v) => serializer.serialize_str(v),
+            RawValue::Array(ref arr) => {
+                let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+                for item in arr {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            RawValue::Object(ref obj) => {
+                let mut map = serializer.serialize_map(Some(obj.len()))?;
+                for (k, v) in obj {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawValue<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde_core::de::Visitor<'de> for Visitor {
+            type Value = RawValue<'de>;
+
+            fn expecting(&self, formatter: &mut Formatter) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                Ok(RawValue::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                Ok(RawValue::Int(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                if let Ok(v) = i64::try_from(v) {
+                    Ok(RawValue::Int(v))
+                } else {
+                    Err(E::invalid_value(
+                        serde_core::de::Unexpected::Unsigned(v),
+                        &"a 64 bit signed integer",
+                    ))
+                }
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                Ok(RawValue::Float(v))
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                Ok(RawValue::String(Str::Borrowed(v)))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                Ok(RawValue::String(Str::Owned(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                self.visit_string(v.to_string())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                Ok(RawValue::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde_core::de::Error,
+            {
+                Ok(RawValue::Null)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_seq<V>(self, mut visitor: V) -> Result<Self::Value, V::Error>
+            where
+                V: SeqAccess<'de>,
+            {
+                let mut vec = Vec::with_capacity(visitor.size_hint().unwrap_or(0));
+
+                while let Some(elem) = visitor.next_element()? {
+                    vec.push(elem);
+                }
+
+                Ok(RawValue::Array(vec.into_boxed_slice()))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut items = BTreeMap::new();
+
+                while let Some((key, value)) = map.next_entry()? {
+                    items.insert(key, value);
+                }
+
+                Ok(RawValue::Object(items))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// An import or export captured for use in a [`Expression::Remap`] instruction
@@ -338,22 +851,58 @@ impl Serialize for Expression<'_> {
         match self {
             Expression::Null => serializer.serialize_unit(),
             Expression::Int(i) => serializer.serialize_i64(*i),
-            Expression::Float(f) => serializer.serialize_f64(*f),
+            Expression::Float(f) => {
+                if f.is_nan() {
+                    ("nan",).serialize(serializer)
+                } else if *f == f64::INFINITY {
+                    ("inf",).serialize(serializer)
+                } else if *f == f64::NEG_INFINITY {
+                    ("-inf",).serialize(serializer)
+                } else {
+                    serializer.serialize_f64(*f)
+                }
+            }
             Expression::String(s) => serializer.serialize_str(s),
             Expression::Bool(b) => serializer.serialize_bool(*b),
             Expression::Object(o) => o.serialize(serializer),
 
             Expression::Error(e) => {
-                if let Some(stack) = e.stack.as_deref() {
-                    ("error", &*e.ty, &*e.message, stack).serialize(serializer)
-                } else {
-                    ("error", &*e.ty, &*e.message).serialize(serializer)
+                let Error {
+                    ty,
+                    message,
+                    stack,
+                    props,
+                } = &**e;
+                match props {
+                    None => match stack.as_deref() {
+                        None => ("error", ty.as_ref(), message.as_ref()).serialize(serializer),
+                        Some(s) => {
+                            ("error", ty.as_ref(), message.as_ref(), s).serialize(serializer)
+                        }
+                    },
+                    Some(props) => {
+                        let v = (
+                            "error",
+                            ty.as_ref(),
+                            message.as_ref(),
+                            stack.as_deref(),
+                            props,
+                        );
+                        v.serialize(serializer)
+                    }
                 }
             }
             Expression::Date(i) => ("date", i).serialize(serializer),
             Expression::Bytes(data) => ("bytes", data).serialize(serializer),
             Expression::Undefined => ("undefined",).serialize(serializer),
             Expression::BigInt(data) => ("bigint", data).serialize(serializer),
+            Expression::Blob {
+                mime_type,
+                readable,
+            } => ("blob", mime_type, readable).serialize(serializer),
+            Expression::Headers { pairs } => ("headers", pairs).serialize(serializer),
+            Expression::Request { url, init } => ("request", url, init).serialize(serializer),
+            Expression::Response { body, init } => ("response", body, init).serialize(serializer),
 
             Expression::Import {
                 resolution,
@@ -520,9 +1069,17 @@ impl<'de> Deserialize<'de> for Expression<'de> {
                         let message: Str<'de> = seq
                             .next_element()?
                             .ok_or_else(|| serde_core::de::Error::invalid_length(2, &expected))?;
-                        let stack: Option<Str<'de>> = seq.next_element()?;
-                        // Intentionally allow extra elements, for forward compatibility
-                        Ok(Expression::Error(Box::new(Error { ty, message, stack })))
+                        // Stack may be JSON null (when props is present but stack is absent)
+                        let stack_raw: Option<Option<Str<'de>>> = seq.next_element()?;
+                        let stack = stack_raw.flatten();
+                        let props: Option<BTreeMap<Str<'de>, Expression<'de>>> =
+                            seq.next_element()?;
+                        Ok(Expression::Error(Box::new(Error {
+                            ty,
+                            message,
+                            stack,
+                            props,
+                        })))
                     }
                     "undefined" => {
                         let expected = "an undefined expression";
@@ -642,6 +1199,79 @@ impl<'de> Deserialize<'de> for Expression<'de> {
                             return Err(serde_core::de::Error::invalid_length(3, &expected));
                         }
                         Ok(Expression::Readable { import_id })
+                    }
+                    "inf" => {
+                        let expected = "an inf expression";
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(2, &expected));
+                        }
+                        Ok(Expression::Float(f64::INFINITY))
+                    }
+                    "-inf" => {
+                        let expected = "a -inf expression";
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(2, &expected));
+                        }
+                        Ok(Expression::Float(f64::NEG_INFINITY))
+                    }
+                    "nan" => {
+                        let expected = "a nan expression";
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(2, &expected));
+                        }
+                        Ok(Expression::Float(f64::NAN))
+                    }
+                    "blob" => {
+                        let expected = "a blob expression";
+                        let mime_type: Str<'de> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(1, &expected))?;
+                        let readable: Box<Expression<'de>> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(2, &expected))?;
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(4, &expected));
+                        }
+                        Ok(Expression::Blob {
+                            mime_type,
+                            readable,
+                        })
+                    }
+                    "headers" => {
+                        let expected = "a headers expression";
+                        let pairs: Box<[(Str<'de>, Str<'de>)]> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(1, &expected))?;
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(3, &expected));
+                        }
+                        Ok(Expression::Headers { pairs })
+                    }
+                    "request" => {
+                        let expected = "a request expression";
+                        let url: Str<'de> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(1, &expected))?;
+                        let init: RequestInit<'de> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(2, &expected))?;
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(4, &expected));
+                        }
+                        Ok(Expression::Request { url, init })
+                    }
+                    "response" => {
+                        let expected = "a response expression";
+                        let body: Box<Expression<'de>> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(1, &expected))?;
+                        let init: ResponseInit<'de> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde_core::de::Error::invalid_length(2, &expected))?;
+                        if seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+                            return Err(serde_core::de::Error::invalid_length(4, &expected));
+                        }
+                        Ok(Expression::Response { body, init })
                     }
                     other_kind => Err(serde_core::de::Error::invalid_value(
                         Unexpected::Str(other_kind),

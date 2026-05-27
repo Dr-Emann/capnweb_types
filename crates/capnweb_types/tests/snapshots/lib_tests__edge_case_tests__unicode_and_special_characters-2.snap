@@ -1,5 +1,5 @@
 ---
-source: tests/lib_tests.rs
+source: crates/capnweb_types/tests/lib_tests.rs
 expression: escaped_string
 ---
 "Line 1\nLine 2\tTabbed"

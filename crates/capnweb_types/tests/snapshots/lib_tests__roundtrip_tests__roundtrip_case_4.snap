@@ -1,5 +1,5 @@
 ---
-source: tests/lib_tests.rs
+source: crates/capnweb_types/tests/lib_tests.rs
 expression: original
 ---
 -2.718
